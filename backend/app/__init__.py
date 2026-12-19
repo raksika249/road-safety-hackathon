@@ -1,0 +1,1 @@
+"""HelmetCheck API application package."""

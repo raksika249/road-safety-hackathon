@@ -1,0 +1,371 @@
+openapi: 3.1.0
+info:
+  title: HelmetCheck Assessment API
+  version: 1.0.0
+  description: >
+    Authenticated, evidence-based helmet assessment API. Assessment states describe
+    visible evidence only and are not guarantees of rider safety.
+servers:
+  - url: /api/v1
+security:
+  - SupabaseBearer: []
+paths:
+  /configuration:
+    get:
+      operationId: getAssessmentConfiguration
+      summary: Get the active assessment disclosure and inference mode
+      description: >
+        Returns only the public disclosure version and whether this deployment uses
+        mocked or hosted inference. It never includes secrets or provider credentials.
+      security: []
+      responses:
+        '200':
+          description: Public assessment configuration required before user acknowledgment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentConfiguration'
+  /assessments:
+    post:
+      operationId: createAssessment
+      summary: Submit front and side images for assessment
+      description: >
+        The frontend must display the active disclosure before submission. The
+        backend rejects missing/false acknowledgment or a disclosure version that
+        does not match server configuration before transmitting either image to
+        Roboflow. The backend generates the acknowledgment timestamp; clients must
+        not send one. Returns no completed result when validation or inference fails.
+        A duplicate idempotency key for the same owner replays prior status/result and
+        never runs inference a second time.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - front_image
+                - side_image
+                - external_inference_acknowledged
+                - external_inference_disclosure_version
+              properties:
+                front_image:
+                  type: string
+                  format: binary
+                  description: JPEG or PNG; maximum 10 MB (10,000,000 bytes).
+                side_image:
+                  type: string
+                  format: binary
+                  description: JPEG or PNG; maximum 10 MB (10,000,000 bytes).
+                external_inference_acknowledged:
+                  type: boolean
+                  enum: [true]
+                  description: Explicit acknowledgment after seeing the external-processing disclosure.
+                external_inference_disclosure_version:
+                  type: string
+                  minLength: 1
+                  maxLength: 64
+                  description: Must exactly match the backend's active disclosure version.
+      responses:
+        '200':
+          description: Previously completed result replayed for the same owner and idempotency key; no new inference was run.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Assessment'
+        '201':
+          description: New assessment completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Assessment'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Idempotency key is already processing or was consumed by a deleted assessment; no inference is started.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Request or image exceeds the configured size limit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: >
+            Image validation failed, acknowledgment is missing/false, or disclosure
+            version does not match the currently active version. No provider call
+            was made for consent validation failures.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Per-user rolling request limit or UTC daily assessment quota exhausted; inference was not called.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: Hosted inference returned an invalid or unsuccessful response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: >
+            Provider unavailable, timed out, or rate-limited; no successful result
+            is returned. An upstream rate limit is distinct from the caller's own
+            assessment quota.
+          headers:
+            Retry-After:
+              description: Optional safe upstream retry hint; the client must still use a new request only when appropriate.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    get:
+      operationId: listAssessments
+      summary: List the authenticated user's assessment history
+      parameters:
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+      responses:
+        '200':
+          description: Owner-scoped, newest-first assessment page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AssessmentSummary'
+                  next_cursor:
+                    type: [string, 'null']
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /assessments/{assessment_id}:
+    parameters:
+      - name: assessment_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getAssessment
+      summary: Get the authenticated user's assessment result
+      responses:
+        '200':
+          description: Assessment metadata and evidence checks; no public image URLs.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Assessment'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      operationId: deleteAssessment
+      summary: Delete the owner's assessment and associated images
+      responses:
+        '204':
+          description: Images and assessment metadata were deleted successfully.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          description: Storage deletion was not confirmed; deletion is not reported as complete.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  securitySchemes:
+    SupabaseBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Supabase Auth access token; server validates claims and signature.
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 128
+  responses:
+    BadRequest:
+      description: Malformed request or missing perspective.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Missing, expired, or invalid authentication.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Assessment does not exist or is not accessible to this user.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    AssessmentConfiguration:
+      type: object
+      additionalProperties: false
+      required: [inference_mode, disclosure_version]
+      properties:
+        inference_mode:
+          type: string
+          enum: [mock, hosted]
+        disclosure_version:
+          type: string
+          minLength: 1
+          maxLength: 64
+    AssessmentState:
+      type: string
+      enum: [Correct, Incorrect, Unable to Verify]
+    AssessmentSummary:
+      type: object
+      required: [id, created_at, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum: [processing, completed, failed]
+        overall_state:
+          oneOf:
+            - $ref: '#/components/schemas/AssessmentState'
+            - type: 'null'
+    Assessment:
+      type: object
+      required:
+        - id
+        - created_at
+        - status
+        - inference_mode
+        - checks
+        - external_inference_acknowledged_at
+        - external_inference_disclosure_version
+      properties:
+        id:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: [string, 'null']
+          format: date-time
+        status:
+          type: string
+          enum: [processing, completed, failed]
+        inference_mode:
+          type: string
+          enum: [mock, hosted]
+          description: Identifies simulated mock output versus hosted Roboflow inference.
+        overall_state:
+          oneOf:
+            - $ref: '#/components/schemas/AssessmentState'
+            - type: 'null'
+        reason:
+          type: [string, 'null']
+        external_inference_acknowledged_at:
+          type: string
+          format: date-time
+          description: Generated by the database server in UTC before the first provider call.
+          readOnly: true
+        external_inference_disclosure_version:
+          type: string
+          description: Exact disclosure version accepted for this assessment.
+          readOnly: true
+        checks:
+          type: array
+          items:
+            $ref: '#/components/schemas/AssessmentCheck'
+        images:
+          type: array
+          description: Perspective metadata only; never public URLs or storage credentials.
+          items:
+            $ref: '#/components/schemas/ImageMetadata'
+    AssessmentCheck:
+      type: object
+      required: [check_type, state, reason_code, reason, confidence_status]
+      properties:
+        check_type:
+          type: string
+          enum: [helmet, chin_strap]
+        state:
+          $ref: '#/components/schemas/AssessmentState'
+        reason_code:
+          type: string
+        reason:
+          type: string
+        confidence_score:
+          type: [number, 'null']
+          minimum: 0
+          maximum: 1
+        confidence_status:
+          type: string
+          enum: [available, low, unavailable, not_validated]
+    ImageMetadata:
+      type: object
+      required: [perspective, media_type, byte_size, deleted]
+      properties:
+        perspective:
+          type: string
+          enum: [front, side]
+        media_type:
+          type: string
+          enum: [image/jpeg, image/png]
+        byte_size:
+          type: integer
+          minimum: 1
+        deleted:
+          type: boolean
+    Error:
+      type: object
+      required: [code, message, request_id]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+          description: Safe, actionable message without stack trace or secret details.
+        request_id:
+          type: string
+          description: Opaque support correlation identifier.
